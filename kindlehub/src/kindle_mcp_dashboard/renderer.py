@@ -96,7 +96,7 @@ def _text_center_y(font: ImageFont.ImageFont, y0: int, y1: int) -> int:
 
 def _fit_text(draw: ImageDraw.ImageDraw, text: str, font: ImageFont.ImageFont, max_w: int) -> str:
     """按真实像素宽度单行截断，防止面板单元格文字越过黑框分割线。"""
-    s = str(text or "")
+    s = " ".join(str(text or "").replace("\r", " ").replace("\n", " ").split())
     if max_w <= 0:
         return ""
     if draw.textlength(s, font=font) <= max_w:
@@ -568,330 +568,333 @@ def _pick_credits_pool(credits_data: Any) -> tuple[str, float, float] | None:
     return max(valid, key=lambda item: item[2])
 
 
-def _draw_k3b_kpis(draw: ImageDraw.ImageDraw, x0: int, y0: int, x1: int, y1: int,
-                   data: dict[str, Any] | None, usable: bool, scale: float,
-                   font_lbl: ImageFont.ImageFont, font_val: ImageFont.ImageFont,
-                   font_sub: ImageFont.ImageFont) -> None:
-    draw.rectangle((x0, y0, x1, y1), fill=255, outline=0, width=2)
-    body_w = x1 - x0
+def _k3b_short_model(name: str) -> str:
+    s = str(name or "?")
+    return s.split("/", 1)[-1] if "/" in s else s
+
+
+def _k3b_date_line(values: dict[str, Any]) -> str:
+    d_obj: dt.date | None = None
+    raw_date = " ".join(str(values.get("system.date") or "").split())
+    m = re.search(r"(\d{4}-\d{2}-\d{2})", raw_date)
+    if m:
+        try:
+            d_obj = dt.date.fromisoformat(m.group(1))
+        except ValueError:
+            d_obj = None
+    if d_obj is None:
+        if raw_date:
+            return raw_date
+        d_obj = dt.datetime.now().date()
+    return f"{d_obj.month}月{d_obj.day}日  星期{'一二三四五六日'[d_obj.weekday()]}"
+
+
+def _k3b_weather_line(values: dict[str, Any], payload: dict[str, Any]) -> str:
+    city = str(payload.get("weather_city") or "").strip()
+    w = (str(values.get("weather.current") or "").splitlines() or [""])[0].strip()
+    if w in {"未设置城市", "获取中…", "未知", ""}:
+        return city or "天气待获取"
+    if city and not w.startswith(city):
+        return f"{city} {w}"
+    return w
+
+
+def _draw_k3b_clock_head(draw: ImageDraw.ImageDraw, x0: int, y0: int, x1: int, y1: int,
+                         rx: int, sx: float, sy: float, smin: float,
+                         values: dict[str, Any], payload: dict[str, Any],
+                         data: dict[str, Any] | None, hdr_txt: str, usable: bool) -> None:
+    clock = str(values.get("system.time") or dt.datetime.now().strftime("%H:%M")).strip()
+    f_clock = _font(max(44, round(78 * smin)), bold=True)
+    f_date = _font(max(15, round(21 * smin)), bold=True)
+    f_wx = _font(max(15, round(20 * smin)), bold=True)
+    f_nxt = _font(max(14, round(18 * smin)), bold=True)
+
+    rx_col = rx + round(288 * sx)
+    clock_w = max(120, rx_col - x0 - round(12 * sx))
+    draw.text((x0, y0 + round(2 * sy)), _fit_text(draw, clock, f_clock, clock_w), font=f_clock, fill=0)
+
+    col_w = max(80, x1 - rx_col)
+    draw.text((rx_col, y0 + round(6 * sy)), _fit_text(draw, _k3b_date_line(values), f_date, col_w), font=f_date, fill=0)
+    draw.text((rx_col, y0 + round(39 * sy)),
+              _fit_text(draw, _k3b_weather_line(values, payload), f_wx, col_w), font=f_wx, fill=0)
     if usable and data:
-        att = data.get("attention") if isinstance(data.get("attention"), dict) else {}
+        nxt = data.get("next_slot")
+        sub_line = f"下次排程 {nxt}" if nxt else "今日排程已结"
+    else:
+        sub_line = hdr_txt.replace("工作台 / ", "工作台")
+    draw.text((rx_col, y0 + round(73 * sy)), _fit_text(draw, sub_line, f_nxt, col_w), font=f_nxt, fill=34)
+
+
+def _draw_k3b_metrics3(draw: ImageDraw.ImageDraw, x0: int, y0: int, x1: int, y1: int,
+                       data: dict[str, Any] | None, usable: bool, sx: float, sy: float) -> None:
+    smin = min(sx, sy)
+    f_lbl = _font(max(13, round(16 * smin)), bold=True)
+    f_val = _font(max(18, round(25 * smin)), bold=True)
+    f_val_svc = _font(max(19, round(27 * smin)), bold=True)
+    f_sub = _font(max(12, round(15 * smin)), bold=True)
+
+    att = (data.get("attention") if (usable and data and isinstance(data.get("attention"), dict)) else None) or {}
+    proj = (data.get("projects") if (usable and data and isinstance(data.get("projects"), dict)) else None) or {}
+
+    if usable and data:
         dec = att["pending_decisions"] if att.get("pending_decisions") is not None else data.get("pending_decisions")
         hnd = att.get("pending_handoffs")
+        alerts = att.get("alerts") or []
+        has_todo = bool(((dec or 0) + (hnd or 0)) > 0 or alerts)
+        if dec is not None and hnd is not None:
+            todo_val = f"{dec}拍 · {hnd}验" if (dec or hnd) else "已清零"
+        elif dec is not None:
+            todo_val = f"{dec} 拍板" if dec else "已清零"
+        else:
+            todo_val = "--"
+        if alerts:
+            al = str(alerts[0])
+            todo_sub = al[2:] if len(al) > 10 and al.startswith("商汤") else al
+        else:
+            todo_sub = "无异常告警"
+
         svc_ok, svc_tot = att.get("services_ok"), att.get("services_total")
         svc_down = att.get("services_down") or []
         jobs = att["job_alerts"] if att.get("job_alerts") is not None else data.get("job_alerts")
-        nxt = data.get("next_slot")
-        alerts = att.get("alerts") or []
-        cells = [
-            ("待拍板决策", f"{dec:02d}" if dec is not None else "--",
-             "需拍板" if (dec or 0) > 0 else ("已清零" if dec == 0 else "未知")),
-            ("待验收交接", f"{hnd:02d}" if hnd is not None else "--",
-             "需验收" if (hnd or 0) > 0 else ("无积压" if hnd == 0 else "未知")),
-            ("常驻服务", f"{svc_ok}/{svc_tot}" if (svc_ok is not None and svc_tot is not None) else "--",
-             f"掉线:{svc_down[0]}" if svc_down else (f"异常任务 {jobs}" if jobs is not None else "状态未知")),
-            ("下次排程", nxt if nxt else "--:--",
-             alerts[0] if alerts else ("今日日程" if nxt else "今日已结")),
-        ]
+        svc_val = f"{svc_ok} / {svc_tot}" if (svc_ok is not None and svc_tot is not None) else "--"
+        if svc_down:
+            svc_sub = f"掉线:{svc_down[0]}"
+        elif jobs:
+            svc_sub = f"异常任务 {jobs}"
+        elif svc_ok is not None and svc_tot is not None and jobs is not None:
+            svc_sub = f"异常 {svc_tot - svc_ok} 服务" if svc_ok < svc_tot else "全部运行中"
+        else:
+            svc_sub = "状态未知"
+
+        ptot = proj.get("total")
+        pact = proj.get("active")
+        pver = proj.get("verify")
+        pdone = proj.get("done")
+        proj_lbl = f"{ptot} 项目" if ptot is not None else "项目脉搏"
+        proj_val = f"{pact} 推进中" if pact is not None else "--"
+        proj_sub = f"{pver if pver is not None else '--'} 验 · {pdone if pdone is not None else '--'} 收口"
     else:
-        sub = "暂不可用" if not data or data.get("state") == "unavailable" else "已过期"
-        cells = [
-            ("待拍板决策", "--", sub),
-            ("待验收交接", "--", sub),
-            ("常驻服务", "--", sub),
-            ("下次排程", "--:--", sub),
-        ]
+        sub_bad = "暂不可用" if not data or data.get("state") == "unavailable" else "已过期"
+        has_todo = False
+        todo_val, todo_sub = "--", sub_bad
+        svc_val, svc_sub = "--", sub_bad
+        proj_lbl, proj_val, proj_sub = "项目脉搏", "--", sub_bad
 
-    pad_x = max(6, round(9 * scale))
-    for i, (lbl, val, sub) in enumerate(cells):
-        cx0 = x0 + round(body_w * i / 4)
-        cx1 = x0 + round(body_w * (i + 1) / 4)
-        if i > 0:
-            draw.line((cx0, y0, cx0, y1), fill=0, width=2)
-        cw = (cx1 - cx0) - pad_x * 2
-        draw.text((cx0 + pad_x, y0 + round(6 * scale)), _fit_text(draw, lbl, font_lbl, cw), font=font_lbl, fill=34)
-        draw.text((cx0 + pad_x, y0 + round(22 * scale)), _fit_text(draw, val, font_val, cw), font=font_val, fill=0)
-        draw.text((cx0 + pad_x, y0 + round(53 * scale)), _fit_text(draw, sub, font_sub, cw), font=font_sub, fill=34)
-
-
-def _draw_k3b_agent_badge(draw: ImageDraw.ImageDraw, bx0: int, by0: int, bx1: int, by1: int,
-                          status: str, font: ImageFont.ImageFont) -> None:
-    label = _K3B_STATUS_TEXT.get(status, "未知")
-    if status == "running":
-        draw.rectangle((bx0, by0, bx1, by1), fill=0)
-        fg = 255
-    elif status in {"waiting", "error"}:
-        draw.rectangle((bx0, by0, bx1, by1), fill=255, outline=0, width=1)
-        draw.rectangle((bx0 + 2, by0 + 2, bx1 - 2, by1 - 2), outline=0, width=1)
-        fg = 0
-    else:
-        draw.rectangle((bx0, by0, bx1, by1), fill=255, outline=0, width=1)
-        fg = 0
-    tw = round(draw.textlength(label, font=font))
-    tx = bx0 + max(1, (bx1 - bx0 - tw) // 2)
-    draw.text((tx, _text_center_y(font, by0, by1)), label, font=font, fill=fg)
+    cards = [
+        ("待办待验", todo_val, todo_sub, has_todo, f_val),
+        ("常驻服务", svc_val, svc_sub, False, f_val_svc),
+        (proj_lbl, proj_val, proj_sub, False, f_val),
+    ]
+    total_w = x1 - x0
+    gap = max(6, round(11 * sx))
+    col_w = (total_w - gap * 2) / 3.0
+    for i, (lbl, val, sub, inv, vf) in enumerate(cards):
+        bx0 = round(x0 + i * (col_w + gap))
+        bx1 = x1 if i == 2 else round(bx0 + col_w)
+        bg, fg, sfg = (0, 255, 255) if inv else (255, 0, 34)
+        draw.rectangle((bx0, y0, bx1, y1), fill=bg, outline=0, width=2)
+        cw = max(20, (bx1 - bx0) - round(20 * sx))
+        px = bx0 + round(10 * sx)
+        draw.text((px, y0 + round(8 * sy)), _fit_text(draw, lbl, f_lbl, cw), font=f_lbl, fill=sfg)
+        draw.text((px, y0 + round(32 * sy)), _fit_text(draw, val, vf, cw), font=vf, fill=fg)
+        draw.text((px, y0 + round(71 * sy)), _fit_text(draw, sub, f_sub, cw), font=f_sub, fill=sfg)
 
 
-def _draw_k3b_agents_panel(image: Image.Image, draw: ImageDraw.ImageDraw,
-                           x0: int, y0: int, x1: int, y1: int,
-                           data: dict[str, Any] | None, usable: bool,
-                           sx: float, sy: float) -> None:
+def _draw_k3b_ai_focus(draw: ImageDraw.ImageDraw, x0: int, y0: int, x1: int, y1: int,
+                       data: dict[str, Any] | None, usable: bool, sx: float, sy: float) -> None:
     smin = min(sx, sy)
-    f_bar = _font(max(10, round(12 * smin)), bold=True)
-    f_bar_r = _font(max(9, round(11 * smin)), bold=True)
-    f_row = _font(max(10, round(12 * smin)), bold=True)
-    f_badge = _font(max(9, round(11 * smin)), bold=True)
-    f_leg = _font(max(9, round(11 * smin)), bold=True)
+    f_top_meta = _font(max(13, round(17 * smin)), bold=True)
+    f_top_main = _font(max(19, round(27 * smin)), bold=True)
+    f_row = _font(max(14, round(18 * smin)), bold=True)
 
-    bar_h = round(25 * sy)
-    row_h = round(27 * sy)
-    proj = (data.get("projects") if (usable and data and isinstance(data.get("projects"), dict)) else None) or {}
-    proj_total = proj.get("total")
     agent_list = (data.get("agents") if (usable and data and isinstance(data.get("agents"), list)) else None) or []
+    spot_y1 = y0 + round(98 * sy)
+    sec_y0 = spot_y1 + round(8 * sy)
 
-    draw.rectangle((x0, y0, x1, y1), fill=255, outline=0, width=2)
-    title_l = f"AI 施工与 {proj_total if proj_total is not None else 14} 项目脉冲"
-    title_r = f"{len(agent_list)} 会话" if usable else "状态未知"
-    _k3b_panel_bar(draw, x0, y0, x1, bar_h, title_l, title_r, f_bar, f_bar_r)
+    # 上半：首条 AI 会话焦点大卡
+    if usable and agent_list:
+        a0 = agent_list[0]
+        st0 = str(a0.get("status") or "unknown")
+        if st0 == "running":
+            draw.rectangle((x0, y0, x1, spot_y1), fill=0)
+            fg = 255
+        elif st0 in {"waiting", "error"}:
+            draw.rectangle((x0, y0, x1, spot_y1), fill=255, outline=0, width=2)
+            draw.rectangle((x0 + 4, y0 + 4, x1 - 4, spot_y1 - 4), outline=0, width=2)
+            fg = 0
+        else:
+            draw.rectangle((x0, y0, x1, spot_y1), fill=255, outline=0, width=2)
+            fg = 0
+        st_lbl = _K3B_STATUS_TEXT.get(st0, "未知")
+        meta_txt = f"AI 焦点 · {st_lbl} · {_k3b_ago(a0.get('ago_seconds'))}"
+        main_txt = f"{a0.get('agent') or 'Agent'} — {a0.get('project') or '—'}"
+        cw = (x1 - x0) - round(24 * sx)
+        draw.text((x0 + round(12 * sx), y0 + round(12 * sy)), _fit_text(draw, meta_txt, f_top_meta, cw), font=f_top_meta, fill=fg)
+        draw.text((x0 + round(12 * sx), y0 + round(44 * sy)), _fit_text(draw, main_txt, f_top_main, cw), font=f_top_main, fill=fg)
+    else:
+        draw.rectangle((x0, y0, x1, spot_y1), fill=255, outline=0, width=2)
+        if not usable:
+            msg = "工作台摘要暂不可用" if not data or data.get("state") == "unavailable" else "工作台摘要已过期"
+        else:
+            msg = "暂无活跃或近期 AI 会话"
+        draw.text((x0 + round(12 * sx), y0 + round(12 * sy)), "AI 焦点", font=f_top_meta, fill=34)
+        draw.text((x0 + round(12 * sx), y0 + round(44 * sy)), _fit_text(draw, msg, f_top_main, (x1 - x0) - round(24 * sx)),
+                  font=f_top_main, fill=0)
 
-    tbl_y = y0 + bar_h
-    pad_x = round(8 * sx)
-    col_badge_x = x0 + round(112 * sx)
-    badge_w = round(68 * sx)
-    badge_h = round(19 * sy)
-    col_proj_x = col_badge_x + badge_w + round(14 * sx)
-    ago_w = round(62 * sx)
-
-    for idx in range(4):
-        ry0 = tbl_y + idx * row_h
-        ry1 = ry0 + row_h - 1
+    # 下半：紧邻 2 条会话记录
+    draw.rectangle((x0, sec_y0, x1, y1), fill=255, outline=0, width=2)
+    rest = agent_list[1:3] if (usable and agent_list) else []
+    row_h = max(1, (y1 - sec_y0) // 2)
+    pad_x = round(12 * sx)
+    for idx in range(2):
+        ry0 = sec_y0 + idx * row_h
+        ry1 = y1 if idx == 1 else ry0 + row_h - 1
         if idx > 0:
             draw.line((x0 + 2, ry0, x1 - 2, ry0), fill=0, width=1)
-        if not usable:
-            if idx == 1:
-                msg = "工作台摘要暂不可用" if not data or data.get("state") == "unavailable" else "工作台摘要已过期"
-                mw = round(draw.textlength(msg, font=f_row))
-                draw.text((x0 + max(pad_x, (x1 - x0 - mw) // 2), _text_center_y(f_row, ry0, ry1)),
-                          msg, font=f_row, fill=34)
+        if idx >= len(rest):
+            if idx == 0 and not rest and usable and agent_list:
+                draw.text((x0 + pad_x, _text_center_y(f_row, ry0, ry1)), "其余工具暂无近期活动", font=f_row, fill=34)
             continue
-        if not agent_list:
-            if idx == 1:
-                msg = "暂无活跃或近期会话"
-                mw = round(draw.textlength(msg, font=f_row))
-                draw.text((x0 + max(pad_x, (x1 - x0 - mw) // 2), _text_center_y(f_row, ry0, ry1)),
-                          msg, font=f_row, fill=34)
-            continue
-        if idx >= len(agent_list):
-            continue
-
-        entry = agent_list[idx]
+        ag = rest[idx]
+        ago_s = _k3b_ago(ag.get("ago_seconds"))
+        aw = round(draw.textlength(ago_s, font=f_row))
         ty = _text_center_y(f_row, ry0, ry1)
-        name = _fit_text(draw, entry.get("agent") or "Agent", f_row, col_badge_x - (x0 + pad_x) - 6)
-        draw.text((x0 + pad_x, ty), name, font=f_row, fill=0)
-
-        by0 = ry0 + max(2, (row_h - badge_h) // 2)
-        _draw_k3b_agent_badge(draw, col_badge_x, by0, col_badge_x + badge_w, by0 + badge_h,
-                              str(entry.get("status") or "unknown"), f_badge)
-
-        proj_name = _fit_text(draw, entry.get("project") or "—", f_row, (x1 - pad_x - ago_w) - col_proj_x - 6)
-        draw.text((col_proj_x, ty), proj_name, font=f_row, fill=0)
-
-        ago_txt = _fit_text(draw, _k3b_ago(entry.get("ago_seconds")), f_badge, ago_w)
-        aw = round(draw.textlength(ago_txt, font=f_badge))
-        draw.text((x1 - pad_x - aw, _text_center_y(f_badge, ry0, ry1)), ago_txt, font=f_badge, fill=0)
-
-    # 项目脉冲双层黑框进度槽 + 图例
-    p_y = tbl_y + 4 * row_h
-    draw.line((x0, p_y, x1, p_y), fill=0, width=2)
-    bar_x0, bar_x1 = x0 + pad_x, x1 - pad_x
-    slot_y0 = p_y + round(7 * sy)
-    slot_y1 = slot_y0 + round(14 * sy)
-    tot = proj.get("total") or 0
-    act = proj.get("active") or 0
-    ver = proj.get("verify") or 0
-    done = proj.get("done") or 0
-    segs = [(act / tot, "solid"), (ver / tot, "hatch"), (done / tot, "empty")] if usable and tot > 0 else []
-    _draw_double_slot(image, draw, bar_x0, slot_y0, bar_x1, slot_y1, segs)
-
-    leg_y0 = slot_y1 + round(5 * sy)
-    sw_sz = max(8, round(10 * smin))
-    leg_cy = _text_center_y(f_leg, leg_y0, y1 - 2)
-    sw_y0 = leg_y0 + max(1, (y1 - 2 - leg_y0 - sw_sz) // 2)
-    cur_x = bar_x0
-    for label_text, sw_mode in (
-        (f"推进中 {act if usable and proj else '--'}", "solid"),
-        (f"待验收 {ver if usable and proj else '--'}", "hatch"),
-        (f"已收口 {done if usable and proj else '--'}", "empty"),
-    ):
-        if sw_mode == "solid":
-            draw.rectangle((cur_x, sw_y0, cur_x + sw_sz, sw_y0 + sw_sz), fill=0)
-        elif sw_mode == "hatch":
-            draw.rectangle((cur_x, sw_y0, cur_x + sw_sz, sw_y0 + sw_sz), fill=255, outline=0, width=1)
-            _fill_hatch_45(image, cur_x + 1, sw_y0 + 1, cur_x + sw_sz, sw_y0 + sw_sz)
-        else:
-            draw.rectangle((cur_x, sw_y0, cur_x + sw_sz, sw_y0 + sw_sz), fill=255, outline=0, width=1)
-        cur_x += sw_sz + round(5 * sx)
-        draw.text((cur_x, leg_cy), label_text, font=f_leg, fill=0)
-        cur_x += round(draw.textlength(label_text, font=f_leg)) + round(18 * sx)
-
-    total_lbl = f"共 {tot} 项" if usable and tot > 0 else "共 -- 项"
-    tw = round(draw.textlength(total_lbl, font=f_leg))
-    draw.text((bar_x1 - tw, leg_cy), total_lbl, font=f_leg, fill=0)
+        draw.text((x1 - pad_x - aw, ty), ago_s, font=f_row, fill=0)
+        st_lbl = _K3B_STATUS_TEXT.get(str(ag.get("status") or "unknown"), "未知")
+        left_s = f"{ag.get('agent') or 'Agent'} · {st_lbl} · {ag.get('project') or '—'}"
+        draw.text((x0 + pad_x, ty), _fit_text(draw, left_s, f_row, (x1 - pad_x - aw) - (x0 + pad_x) - 10),
+                  font=f_row, fill=0)
 
 
-def _draw_k3b_channels_panel(draw: ImageDraw.ImageDraw, x0: int, y0: int, x1: int, y1: int,
-                             data: dict[str, Any] | None, usable: bool,
-                             sx: float, sy: float) -> None:
+def _draw_k3b_bottom_cards(image: Image.Image, draw: ImageDraw.ImageDraw,
+                           rx: int, x0: int, y0: int, x1: int, y1: int,
+                           data: dict[str, Any] | None, usable: bool,
+                           credits_data: Any, sx: float, sy: float) -> None:
     smin = min(sx, sy)
-    f_bar = _font(max(10, round(12 * smin)), bold=True)
-    f_bar_r = _font(max(9, round(11 * smin)), bold=True)
-    f_name = _font(max(10, round(12 * smin)), bold=True)
-    f_sub = _font(max(9, round(11 * smin)), bold=True)
-    bar_h = round(25 * sy)
+    f_lbl = _font(max(13, round(16 * smin)), bold=True)
+    f_sub = _font(max(12, round(15 * smin)), bold=True)
+    f_tok = _font(max(22, round(32 * smin)), bold=True)
+    f_mod = _font(max(14, round(18 * smin)), bold=True)
+    f_cr = _font(max(20, round(30 * smin)), bold=True)
+    f_ck = _font(max(15, round(20 * smin)), bold=True)
+    f_ft = _font(max(16, round(22 * smin)), bold=True)
 
-    channels = (data.get("channels") if (usable and data and isinstance(data.get("channels"), list)) else None) or []
-    if usable and channels:
-        online_cnt = sum(1 for c in channels if c.get("online"))
-        right_lbl = "全渠道可用" if online_cnt == len(channels) else f"{online_cnt}/{len(channels)} 在线"
-        slots = channels[:3]
-    else:
-        right_lbl = "暂不可用" if not usable else "无数据"
-        slots = [{"name": n, "online": False, "status_text": right_lbl} for n in ("小浣熊", "Loomy", "Trae")]
-
-    draw.rectangle((x0, y0, x1, y1), fill=255, outline=0, width=2)
-    _k3b_panel_bar(draw, x0, y0, x1, bar_h, "扩展渠道在线状态", right_lbl, f_bar, f_bar_r)
-
-    grid_y = y0 + bar_h
-    cols = max(1, len(slots))
-    body_w = x1 - x0
-    pad_x = round(8 * sx)
-    for i, ch in enumerate(slots):
-        cx0 = x0 + round(body_w * i / cols)
-        cx1 = x0 + round(body_w * (i + 1) / cols)
-        if i > 0:
-            draw.line((cx0, grid_y, cx0, y1), fill=0, width=2)
-        cw = (cx1 - cx0) - pad_x * 2
-        cname = str(ch.get("name") or "")
-        if usable and channels and not ch.get("online"):
-            cname += " [离线]"
-        st_text = str(ch.get("status_text") or ("在线正常" if ch.get("online") else "离线"))
-        draw.text((cx0 + pad_x, grid_y + round(7 * sy)), _fit_text(draw, cname, f_name, cw), font=f_name, fill=0)
-        draw.text((cx0 + pad_x, grid_y + round(25 * sy)), _fit_text(draw, st_text, f_sub, cw), font=f_sub, fill=34)
-
-
-def _draw_k3b_usage_panel(image: Image.Image, draw: ImageDraw.ImageDraw,
-                          x0: int, y0: int, x1: int, y1: int,
-                          data: dict[str, Any] | None, usable: bool,
-                          credits_data: Any, sx: float, sy: float) -> None:
-    smin = min(sx, sy)
-    f_bar = _font(max(10, round(12 * smin)), bold=True)
-    f_bar_r = _font(max(9, round(11 * smin)), bold=True)
-    f_tot = _font(max(16, round(23 * smin)), bold=True)
-    f_unit = _font(max(10, round(12 * smin)), bold=True)
-    f_mname = _font(max(10, round(12 * smin)), bold=True)
-    f_msub = _font(max(9, round(11 * smin)), bold=True)
-    f_wlbl = _font(max(9, round(12 * smin)), bold=True)
-    f_wval = _font(max(11, round(16 * smin)), bold=True)
-
-    bar_h = round(25 * sy)
     quota = (data.get("quota") if (usable and data and isinstance(data.get("quota"), dict)) else None) or {}
     q_ok = bool(usable and quota.get("available"))
     calls = quota.get("calls")
+    combined = quota.get("combined_usage") if q_ok else None
+    c_ok = (isinstance(combined, dict) and combined.get("calls") is not None
+            and bool(combined.get("total_tokens_human")))
 
-    draw.rectangle((x0, y0, x1, y1), fill=255, outline=0, width=2)
-    right_hdr = f"{calls} 次调用" if (q_ok and calls is not None) else "-- 次调用"
-    _k3b_panel_bar(draw, x0, y0, x1, bar_h, "今日消耗与每日福利", right_hdr, f_bar, f_bar_r)
+    # 左块：今日 Token（优先「本机直连 + WB 网关」合计）与 Top 2 模型
+    lx1 = rx + round(306 * sx)
+    draw.rectangle((x0, y0, lx1, y1), fill=255, outline=0, width=2)
+    lp = x0 + round(12 * sx)
+    lw = (lx1 - round(12 * sx)) - lp
+    ec, cp = quota.get("engines_count"), quota.get("cache_pct")
+    if c_ok:
+        ccp = combined.get("cache_pct")
+        hdr_l = f"今日 AI · {combined.get('calls')} 次" + (f" · 缓 {ccp}%" if ccp is not None else "")
+    elif q_ok and calls is not None:
+        if ec and cp is not None:
+            hdr_l = f"今日 AI · {calls} 次 · 缓 {cp}%"
+        elif ec:
+            hdr_l = f"今日 AI · {calls} 次 · {ec} 引擎"
+        else:
+            hdr_l = f"今日 Token · {calls} 次"
+    else:
+        hdr_l = "今日 Token"
+    draw.text((lp, y0 + round(10 * sy)), _fit_text(draw, hdr_l, f_lbl, lw), font=f_lbl, fill=34)
 
-    body_y = y0 + bar_h
-    body_w = x1 - x0
-    split_x = x0 + round(body_w * 331 / 572)
-    draw.line((split_x, body_y, split_x, y1), fill=0, width=2)
+    tot_str = (str(combined.get("total_tokens_human")) if c_ok
+               else (str(quota.get("total_tokens_human") or "--") if q_ok else "--"))
+    tot_y = 28 if c_ok else 34
+    draw.text((lp, y0 + round(tot_y * sy)), _fit_text(draw, tot_str, f_tok, lw), font=f_tok, fill=0)
+    if c_ok:
+        sub_line = (f"本机 {combined.get('local_tokens_human') or '--'}"
+                    f" · WB {combined.get('wb_tokens_human') or '--'}")
+        draw.text((lp, y0 + round(66 * sy)), _fit_text(draw, sub_line, f_sub, lw), font=f_sub, fill=34)
 
-    # 左栏：总 Token + Top 3 模型（双层黑框进度槽）
-    lx0, lx1 = x0 + round(10 * sx), split_x - round(10 * sx)
-    lw = lx1 - lx0
-    tot_tok = quota.get("total_tokens_human") if q_ok else None
-    tot_str = tot_tok if tot_tok else "--"
-    draw.text((lx0, body_y + round(12 * sy)), _fit_text(draw, tot_str, f_tot, lw - round(45 * sx)), font=f_tot, fill=0)
-    tot_w = round(draw.textlength(tot_str, font=f_tot))
-    draw.text((lx0 + tot_w + round(6 * sx), body_y + round(21 * sy)),
-              "Token" if q_ok else "暂无用量", font=f_unit, fill=0)
-
-    models_list = (quota.get("top_models") or [])[:3] if q_ok else []
-    model_y0 = body_y + round(54 * sy)
-    row_step = max(round(56 * sy), round((y1 - model_y0 - round(8 * sy)) / 3))
+    models_list = ((combined.get("top_models") if c_ok else quota.get("top_models")) or [])[:2]
+    row0, gap = (96, 81) if c_ok else (92, 84)
     if not models_list:
         msg = "工作台用量暂不可用" if not usable else "今日暂无模型调用"
-        draw.text((lx0, model_y0 + round(24 * sy)), _fit_text(draw, msg, f_mname, lw), font=f_mname, fill=34)
+        draw.text((lp, y0 + round((row0 + 20) * sy)), _fit_text(draw, msg, f_mod, lw), font=f_mod, fill=34)
     for idx, item in enumerate(models_list):
-        my = model_y0 + idx * row_step
-        if my + round(48 * sy) > y1 - 4:
-            break
+        my = y0 + round((row0 + idx * gap) * sy)
         pct = max(0, min(100, int(item.get("share_pct") or 0)))
-        pct_str = f"{pct}%"
-        pw = round(draw.textlength(pct_str, font=f_mname))
-        m_name = _fit_text(draw, item.get("model") or "?", f_mname, lw - pw - 8)
-        draw.text((lx0, my), m_name, font=f_mname, fill=0)
-        draw.text((lx1 - pw, my), pct_str, font=f_mname, fill=0)
+        pct_s = f"{pct}%"
+        pw = round(draw.textlength(pct_s, font=f_mod))
+        m_name = _k3b_short_model(item.get("model") or "?")
+        draw.text((lp, my), _fit_text(draw, m_name, f_mod, lw - pw - 8), font=f_mod, fill=0)
+        draw.text((lp + lw - pw, my), pct_s, font=f_mod, fill=0)
 
-        mc = item.get("calls")
-        mtok = item.get("tokens_human") or "0"
-        sub_txt = f"{mc if mc is not None else 0}次 · {mtok}"
-        draw.text((lx0, my + round(18 * sy)), _fit_text(draw, sub_txt, f_msub, lw), font=f_msub, fill=34)
-        _draw_double_slot(image, draw, lx0, my + round(36 * sy), lx1, my + round(48 * sy),
+        mc, mtok = item.get("calls"), (item.get("tokens_human") or "0")
+        draw.text((lp, my + round(24 * sy)),
+                  _fit_text(draw, f"{mc if mc is not None else 0} 次 · {mtok}", f_sub, lw), font=f_sub, fill=34)
+        _draw_double_slot(image, draw, lp, my + round(47 * sy), lp + lw, my + round(61 * sy),
                           [(pct / 100.0, "solid")])
 
-    # 右栏：国内积分（或 WB 账号池回退） + 每日签到黑框 + 待领免费福利实心黑块
-    rx0, rx1 = split_x + round(10 * sx), x1 - round(10 * sx)
-    rw = rx1 - rx0
-    pad_v = round(12 * sy)
-    gap_v = round(12 * sy)
-    ry_cur = body_y + pad_v
-    avail_r = max(120, (y1 - body_y) - pad_v * 2 - gap_v * 2)
-    top_h = round(avail_r * 0.30)
-    mid_h = round(avail_r * 0.33)
+    # 右块上：国内积分（或 WB 账号池回退） + 每日签到
+    rx0 = rx + round(318 * sx)
+    top_y1 = y0 + round(186 * sy)
+    draw.rectangle((rx0, y0, x1, top_y1), fill=255, outline=0, width=2)
+    rp = rx0 + round(12 * sx)
+    rw_in = (x1 - round(12 * sx)) - rp
 
-    # 1) 国内积分（有密码且拉到余额）或回退 WB 账号池
     pool = _pick_credits_pool(credits_data)
+    remote_bal = quota.get("remote_balance") if usable else None
+    draw_bar, pool_status = True, ""
     if pool is not None:
         realm, remain, size = pool
         pct = max(0.0, min(100.0, remain / size * 100.0))
-        pool_lbl = f"{_K3B_REALM_CN.get(realm, realm)}积分（剩 {pct:.0f}%）"
-        pool_val = f"{remain:,.0f} / {size:,.0f}"
+        pool_lbl = f"{_K3B_REALM_CN.get(realm, realm)}积分 (剩 {pct:.0f}%)"
+        pool_val = f"{remain:,.0f}"
+        pool_sub = f"总额 {size:,.0f}"
         pool_ratio = pct / 100.0
+    elif usable and remote_bal is not None:
+        realm_cn = _K3B_REALM_CN.get(str(quota.get("remote_realm") or "cn"), "国内")
+        pool_lbl = f"{realm_cn}积分 · 远端实时"
+        pool_val = f"{remote_bal:,.0f}"
+        accts, hhmm = quota.get("remote_accounts"), quota.get("remote_updated_hhmm")
+        pool_sub = (
+            f"{accts} 账号 · {hhmm} 同步"
+            if (accts and hhmm) else (f"{accts} 个启用账号" if accts else "远端实时余额")
+        )
+        draw_bar, pool_status = False, "已直连 /v1 余额接口"
     else:
         pool_lbl = "WB 账号池"
         ready, total = quota.get("accounts_ready"), quota.get("accounts_total")
         if usable and ready is not None and total is not None and total > 0:
             pool_val = f"{ready}/{total} 就绪"
+            pool_sub = "扩展账号池正常"
             pool_ratio = max(0.0, min(1.0, ready / total))
         else:
             pool_val = "未接入" if usable else "暂不可用"
+            pool_sub = "暂无积分池数据"
             pool_ratio = 0.0
 
-    draw.text((rx0, ry_cur), _fit_text(draw, pool_lbl, f_wlbl, rw), font=f_wlbl, fill=34)
-    draw.text((rx0, ry_cur + round(20 * sy)), _fit_text(draw, pool_val, f_wval, rw), font=f_wval, fill=0)
-    slot_y0 = ry_cur + round(46 * sy)
-    _draw_double_slot(image, draw, rx0, slot_y0, rx1, min(ry_cur + top_h, slot_y0 + round(13 * sy)),
-                      [(pool_ratio, "solid")])
-
-    # 2) 每日签到黑框
-    box2_y0 = ry_cur + top_h + gap_v
-    box2_y1 = box2_y0 + mid_h
-    draw.rectangle((rx0, box2_y0, rx1, box2_y1), fill=255, outline=0, width=2)
-    ck_done, ck_tot = quota.get("checkin_done"), quota.get("checkin_total")
-    if usable and ck_done is not None and ck_tot is not None:
-        ck_val = f"{ck_done}/{ck_tot} " + ("已完成" if ck_tot > 0 and ck_done >= ck_tot else "进行中")
+    draw.text((rp, y0 + round(10 * sy)), _fit_text(draw, pool_lbl, f_lbl, rw_in), font=f_lbl, fill=34)
+    draw.text((rp, y0 + round(34 * sy)), _fit_text(draw, pool_val, f_cr, rw_in), font=f_cr, fill=0)
+    draw.text((rp, y0 + round(74 * sy)), _fit_text(draw, pool_sub, f_sub, rw_in), font=f_sub, fill=34)
+    if draw_bar:
+        _draw_double_slot(image, draw, rp, y0 + round(100 * sy), rp + rw_in, y0 + round(114 * sy),
+                          [(pool_ratio, "solid")])
     else:
-        ck_val = "暂无数据"
-    draw.text((rx0 + round(9 * sx), box2_y0 + round(12 * sy)), "每日签到", font=f_wlbl, fill=34)
-    draw.text((rx0 + round(9 * sx), box2_y0 + round(36 * sy)),
-              _fit_text(draw, ck_val, f_wval, rw - round(18 * sx)), font=f_wval, fill=0)
+        draw.text((rp, y0 + round(99 * sy)), _fit_text(draw, pool_status, f_sub, rw_in), font=f_sub, fill=34)
 
-    # 3) 待领免费福利（实心黑底白字）
-    box3_y0 = box2_y1 + gap_v
-    box3_y1 = y1 - pad_v
-    draw.rectangle((rx0, box3_y0, rx1, box3_y1), fill=0)
+    ck_line_y = y0 + round(130 * sy)
+    draw.line((rx0, ck_line_y, x1, ck_line_y), fill=0, width=1)
+    if usable and quota.get("checkin_available") is False:
+        ck_txt = "远端在线 · 签到未开放" if remote_bal is not None else "远端签到暂未开放"
+    else:
+        ck_d, ck_t = quota.get("checkin_done"), quota.get("checkin_total")
+        ck_txt = f"每日签到  {ck_d} / {ck_t}" if (usable and ck_d is not None and ck_t is not None) else "每日签到  暂无数据"
+    draw.text((rp, _text_center_y(f_ck, ck_line_y, top_y1)), _fit_text(draw, ck_txt, f_ck, rw_in), font=f_ck, fill=0)
+
+    # 右块下：待领免费福利（实心黑底白字）
+    bot_y0 = y0 + round(196 * sy)
+    draw.rectangle((rx0, bot_y0, x1, y1), fill=0)
     ft_cnt = quota.get("free_tokens_unclaimed_count") if usable else None
     ft_rmb = quota.get("free_tokens_unclaimed_rmb") if usable else None
     if ft_cnt is None:
@@ -902,15 +905,14 @@ def _draw_k3b_usage_panel(image: Image.Image, draw: ImageDraw.ImageDraw,
         ft_val = f"{ft_cnt} 张 · 约 ¥{ft_rmb}"
     else:
         ft_val = f"{ft_cnt} 张"
-    draw.text((rx0 + round(9 * sx), box3_y0 + round(14 * sy)), "待领免费福利", font=f_wlbl, fill=255)
-    draw.text((rx0 + round(9 * sx), box3_y0 + round(39 * sy)),
-              _fit_text(draw, ft_val, f_wval, rw - round(18 * sx)), font=f_wval, fill=255)
+    draw.text((rp, bot_y0 + round(8 * sy)), "待领免费福利", font=_font(max(12, round(15 * smin)), bold=True), fill=255)
+    draw.text((rp, bot_y0 + round(32 * sy)), _fit_text(draw, ft_val, f_ft, rw_in), font=f_ft, fill=255)
 
 
 def _draw_k3b_footer(draw: ImageDraw.ImageDraw, x0: int, y0: int, x1: int, y1: int,
                      values: dict[str, Any], summary_wrap: dict[str, Any],
                      relay_status: str, usable: bool, smin: float) -> None:
-    f_foot = _font(max(9, round(11 * smin)), bold=True)
+    f_foot = _font(max(11, round(14 * smin)), bold=True)
     data = summary_wrap.get("data") if isinstance(summary_wrap.get("data"), dict) else None
     updated_at = (data or {}).get("updated_at")
     now_hhmm = str(values.get("system.time") or dt.datetime.now().strftime("%H:%M"))
@@ -934,7 +936,7 @@ def _draw_k3b_footer(draw: ImageDraw.ImageDraw, x0: int, y0: int, x1: int, y1: i
 
 def _draw_k3b(image: Image.Image, draw: ImageDraw.ImageDraw, region: dict[str, Any],
               values: dict[str, Any], scale: float, inset: int = 0) -> None:
-    """绘制 K3-B（黑条双层框重墨版）全屏仪表盘，严禁浅灰底色（>40）吞色。"""
+    """绘制工作台大字桌面时钟主屏（方案 C：80px 主时钟 + 三大卡 + AI 焦点 + 双栏消耗福利，严禁浅灰吞色）。"""
     rx, ry, rw, rh = _box(region, scale, inset)
     sx, sy = rw / 600.0, rh / 760.0
     smin = min(sx, sy)
@@ -947,36 +949,17 @@ def _draw_k3b(image: Image.Image, draw: ImageDraw.ImageDraw, region: dict[str, A
     credits_data = payload.get("credits")
     relay_status = str(payload.get("relay_status") or "本机直连")
 
-    x0 = rx + round(14 * sx)
-    x1 = rx + rw - round(14 * sx)
-    hdr_txt, snap_txt, usable = _k3b_banner_state(summary_wrap)
+    x0 = rx + round(16 * sx)
+    x1 = rx + rw - round(16 * sx)
+    hdr_txt, _snap_txt, usable = _k3b_banner_state(summary_wrap)
 
-    # 1) 顶部 32px 实心黑底白字横幅
-    hdr_y0 = ry + round(9 * sy)
-    _k3b_panel_bar(draw, x0, hdr_y0, x1, round(32 * sy), hdr_txt, snap_txt,
-                   _font(max(12, round(16 * smin)), bold=True),
-                   _font(max(10, round(12 * smin)), bold=True), pad_x=10)
-
-    # 2) 4 格 2px 黑框 KPI
-    kpi_y0 = ry + round(48 * sy)
-    _draw_k3b_kpis(draw, x0, kpi_y0, x1, ry + round(122 * sy), data, usable, smin,
-                   _font(max(9, round(11 * smin)), bold=True),
-                   _font(max(18, round(25 * smin)), bold=True),
-                   _font(max(9, round(11 * smin)), bold=True))
-
-    # 3) 面板 1：AI 施工与 14 项目脉冲
-    _draw_k3b_agents_panel(image, draw, x0, ry + round(129 * sy), x1, ry + round(308 * sy),
-                           data, usable, sx, sy)
-
-    # 4) 面板 2：扩展渠道在线状态
-    _draw_k3b_channels_panel(draw, x0, ry + round(315 * sy), x1, ry + round(386 * sy),
-                             data, usable, sx, sy)
-
-    # 5) 面板 3：今日消耗与每日福利
-    _draw_k3b_usage_panel(image, draw, x0, ry + round(393 * sy), x1, ry + round(719 * sy),
-                          data, usable, credits_data, sx, sy)
-
-    # 6) 底部 26px 实心黑底白字健康栏
-    _draw_k3b_footer(draw, x0, ry + round(726 * sy), x1, ry + round(752 * sy),
+    _draw_k3b_clock_head(draw, x0, ry + round(6 * sy), x1, ry + round(118 * sy),
+                         rx, sx, sy, smin, values, payload, data, hdr_txt, usable)
+    _draw_k3b_metrics3(draw, x0, ry + round(126 * sy), x1, ry + round(228 * sy),
+                       data, usable, sx, sy)
+    _draw_k3b_ai_focus(draw, x0, ry + round(240 * sy), x1, ry + round(440 * sy),
+                       data, usable, sx, sy)
+    _draw_k3b_bottom_cards(image, draw, rx, x0, ry + round(452 * sy), x1, ry + round(720 * sy),
+                           data, usable, credits_data, sx, sy)
+    _draw_k3b_footer(draw, x0, ry + round(728 * sy), x1, ry + round(754 * sy),
                      values, summary_wrap, relay_status, usable, smin)
-

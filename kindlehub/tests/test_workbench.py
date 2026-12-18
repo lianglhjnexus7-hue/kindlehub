@@ -292,6 +292,32 @@ SAMPLE_V2 = {
         ],
         "accounts_ready": 7,
         "accounts_total": 9,
+        "remote_usage": {
+            "available": True,
+            "stale": False,
+            "date": "2026-12-18",
+            "calls": 3669,
+            "total_tokens_human": "6.88 亿",
+            "cache_pct": 94,
+            "updated_hhmm": "22:51",
+            "top_models": [
+                {"model": "deepseek-v4.1-flash", "calls": 1877, "tokens_human": "2.86 亿", "share_pct": 42},
+                {"model": "raccoon/sn-deepseek-v4-1-flash-1214", "calls": 822, "tokens_human": "2.56 亿", "share_pct": 37},
+            ],
+        },
+        "combined_usage": {
+            "available": True,
+            "calls": 3894,
+            "total_tokens_human": "7.53 亿",
+            "cache_pct": 94,
+            "local_tokens_human": "6494.4 万",
+            "wb_tokens_human": "6.88 亿",
+            "wb_stale": False,
+            "top_models": [
+                {"model": "deepseek-v4.1-flash", "calls": 1877, "tokens_human": "2.86 亿", "share_pct": 38},
+                {"model": "raccoon/sn-deepseek-v4-1-flash-1214", "calls": 822, "tokens_human": "2.56 亿", "share_pct": 34},
+            ],
+        },
         "checkin_done": 12,
         "checkin_total": 12,
         "free_tokens_unclaimed_count": 15,
@@ -308,6 +334,10 @@ def test_v2_decode_and_path_rejection(monkeypatch):
     assert snap["cache_stale"] is False
     assert snap["data"]["projects"] == {"total": 14, "active": 6, "verify": 5, "done": 3}
     assert snap["data"]["quota"]["free_tokens_unclaimed_rmb"] == 1130
+    assert snap["data"]["quota"]["remote_usage"]["calls"] == 3669
+    assert snap["data"]["quota"]["remote_usage"]["top_models"][0]["share_pct"] == 42
+    assert snap["data"]["quota"]["combined_usage"]["calls"] == 3894
+    assert snap["data"]["quota"]["combined_usage"]["local_tokens_human"] == "6494.4 万"
 
     bad = deepcopy(SAMPLE_V2)
     bad["agents"][0]["project"] = "/" + "Users/alice/secret"
@@ -343,19 +373,34 @@ def test_k3b_render_eink_constraints_and_credits_branches():
     assert im.mode == "L"
     assert len(set(im.get_flattened_data())) <= 16
 
-    # 右上角 210px 系统栏避让区（y < 38）必须 100% 纯白 255
+    # 右上角 210px 系统栏避让区（y < 38）必须 100% 纯白 255；同时验证顶部电量图保留绘制
     reserved = im.crop((390, 0, 600, 38))
     assert set(reserved.get_flattened_data()) == {255}
+    assert 0 in set(im.crop((14, 6, 385, 34)).get_flattened_data())
 
-    # 抗吞色核验：顶部黑底横幅与面板标题条为纯黑 0；KPI 框内空白处为纯白 255；
-    # 双层黑框内隙为 255，斜纹区仅由纯黑 0 与纯白 255 构成
-    assert im.getpixel((300, 65)) == 0
-    assert im.getpixel((570, 52)) == 0
-    assert im.getpixel((300, 181)) == 0
-    assert im.getpixel((50, 92)) == 255
-    assert im.getpixel((24, 311)) == 255
-    hatch_pixels = set(im.crop((280, 313, 390, 320)).get_flattened_data())
-    assert hatch_pixels <= {0, 255} and len(hatch_pixels) == 2
+    # 抗吞色核验：方案 C 首张待办待验反白卡为纯黑 0；AI running 焦点卡为纯黑 0；
+    # 次卡与常驻服务内部留白为纯白 255；待领福利与页脚黑条为纯黑 0
+    assert im.getpixel((24, 180)) == 0
+    assert im.getpixel((30, 286)) == 0
+    assert im.getpixel((300, 778)) == 0
+    assert im.getpixel((570, 752)) == 0
+    assert im.getpixel((380, 180)) == 255
+    assert im.getpixel((100, 392)) == 255
+    assert im.getpixel((565, 510)) == 255
+
+    # 验证 EY21 (758x1024) 默认配置与自适应大字等比缩放及灰度约束
+    ey21_cfg = validate_dashboard(build_k3b_dashboard({
+        "device": dict(
+            __import__("kindle_mcp_dashboard.defaults", fromlist=["DEVICE_PROFILES"]).DEVICE_PROFILES["ey21"]
+        ),
+        "settings": DEFAULT_DASHBOARD["settings"],
+    }))
+    assert ey21_cfg["device"]["top_inset"] == 40
+    im_ey = render_dashboard(ey21_cfg, values=values_with_credits, fetch=False)
+    assert im_ey.size == (758, 1024)
+    assert len(set(im_ey.get_flattened_data())) <= 16
+    ey_reserved_x0 = 758 - round(758 * 210 / 600)
+    assert set(im_ey.crop((ey_reserved_x0, 0, 758, 38)).get_flattened_data()) == {255}
 
     # 2) 无积分池密码时优雅回退 WB 账号池（7/9 就绪）
     values_fallback = dict(base_values)
@@ -411,3 +456,192 @@ def test_k3b_preset_skips_duplicate_agents_and_analytics_collection(tmp_path, mo
     web._warm_once(store)
     png = render_png(store.read(), fetch=False)
     assert png.startswith(b"\x89PNG")
+
+
+def test_v2_decode_quota_remote_fields_and_render_fallback(monkeypatch):
+    from kindle_mcp_dashboard.defaults import build_k3b_dashboard
+    from kindle_mcp_dashboard.renderer import render_dashboard
+
+    rich = deepcopy(SAMPLE_V2)
+    rich["quota"].update({
+        "cache_pct": 87,
+        "engines_count": 4,
+        "remote_balance": 11629.21,
+        "remote_accounts": 9,
+        "remote_updated_hhmm": "00:14",
+        "remote_realm": "cn",
+        "checkin_available": False,
+    })
+    decoded = workbench._decode(rich)
+    assert decoded["quota"]["cache_pct"] == 87
+    assert decoded["quota"]["engines_count"] == 4
+    assert decoded["quota"]["remote_balance"] == 11629
+    assert decoded["quota"]["remote_updated_hhmm"] == "00:14"
+    assert decoded["quota"]["checkin_available"] is False
+
+    for bad_key, bad_val in (
+        ("cache_pct", 101),
+        ("remote_updated_hhmm", "25:99"),
+        ("checkin_available", "no"),
+        ("remote_realm", "evil"),
+        ("remote_realm", "/tmp/x"),
+        ("remote_realm", r"C:\x"),
+        ("remote_realm", r"=C:\x"),
+        ("remote_realm", r'"D:\x"'),
+        ("remote_usage", "bad"),
+        ("remote_usage", {"available": "yes"}),
+        ("remote_usage", {"stale": 1}),
+        ("remote_usage", {"date": "2026/12/18"}),
+        ("remote_usage", {"updated_hhmm": "25:99"}),
+        ("remote_usage", {"cache_pct": 101}),
+        ("remote_usage", {"top_models": [{"model": "/" + "Users/alice/secret", "calls": 1}]}),
+        ("combined_usage", {"wb_stale": "no"}),
+        ("combined_usage", {"top_models": [{"model": "m", "share_pct": -1}]}),
+    ):
+        bad_p = deepcopy(rich)
+        bad_p["quota"][bad_key] = bad_val
+        with pytest.raises(ValueError):
+            workbench._decode(bad_p)
+
+    assert workbench._text("https://example.test", 32) == "https://example.test"
+    for bad_path in ("/tmp/secret", r"C:\Users\alice\secret", r"prefix=C:\Users\alice\secret", r'"D:\secret"', r"[E:/tmp]"):
+        bad_agent = deepcopy(rich)
+        bad_agent["agents"][0]["project"] = bad_path
+        _reset()
+        _stub(monkeypatch, bad_agent)
+        assert workbench.snapshot_data(fetch=True, force=True)["data"]["state"] == "unavailable"
+
+    partial = deepcopy(rich)
+    partial["state"] = "partial"
+    partial["job_alerts"] = None
+    partial["attention"].update({
+        "services_ok": None,
+        "services_total": None,
+        "services_down": [],
+        "job_alerts": None,
+    })
+    partial["projects"] = None
+    drawn_texts: list[str] = []
+    from PIL import ImageDraw
+    orig_draw_text = ImageDraw.ImageDraw.text
+    def _spy_text(self, xy, text, *args, **kwargs):
+        drawn_texts.append(str(text))
+        return orig_draw_text(self, xy, text, *args, **kwargs)
+    monkeypatch.setattr(ImageDraw.ImageDraw, "text", _spy_text)
+    im_partial = render_dashboard(validate_dashboard(build_k3b_dashboard(DEFAULT_DASHBOARD)), values={
+        "system.time": "01:00",
+        "weather.current": "24℃ 晴",
+        "system.battery": 88,
+        "system.charging": False,
+        "system.client_version": "1.13.1",
+        "workbench.k3b": {"summary": {"collected": True, "cache_stale": False, "data": workbench._decode(partial)}, "credits": None, "weather_city": "湛江", "relay_status": "中继正常"},
+    }, fetch=False)
+    assert im_partial.size == (600, 800)
+    assert "全部运行中" not in drawn_texts
+    assert "14 项目" not in drawn_texts
+    assert "状态未知" in drawn_texts
+    assert "项目脉搏" in drawn_texts
+    monkeypatch.undo()
+
+    cfg = validate_dashboard(build_k3b_dashboard(DEFAULT_DASHBOARD))
+    im = render_dashboard(cfg, values={
+        "system.time": "00:45",
+        "weather.current": "24℃ 晴",
+        "system.battery": 90,
+        "system.charging": False,
+        "system.client_version": "1.13.1",
+        "workbench.k3b": {
+            "summary": {"collected": True, "cache_stale": False, "data": decoded},
+            "credits": None,
+            "weather_city": "湛江",
+            "relay_status": "中继正常",
+        },
+    }, fetch=False)
+    assert im.size == (600, 800)
+    assert im.mode == "L"
+    assert len(set(im.get_flattened_data())) <= 16
+    assert set(im.crop((390, 0, 600, 38)).get_flattened_data()) == {255}
+
+
+def test_transient_timeout_preserves_fresh_cache_until_expiry_while_contract_error_fails_closed(monkeypatch):
+    assert workbench.TIMEOUT >= 4.0
+    _reset()
+    clock = [100.0]
+    monkeypatch.setattr(workbench.time, "monotonic", lambda: clock[0])
+
+    _stub(monkeypatch, SAMPLE_V2)
+    snap1 = workbench.snapshot_data(fetch=True, force=True)
+    assert snap1["data"]["state"] == "ok"
+
+    def raise_timeout(*a, **k):
+        raise TimeoutError("timed out")
+
+    monkeypatch.setattr(workbench.urllib.request, "urlopen", raise_timeout)
+    clock[0] = 160.0
+    snap2 = workbench.snapshot_data(fetch=True, force=True)
+    assert snap2["data"]["state"] == "ok"
+    assert snap2["cache_stale"] is False
+    assert snap2["data"]["projects"] == {"total": 14, "active": 6, "verify": 5, "done": 3}
+    assert workbench.status()["error"] == "TimeoutError"
+    assert workbench.status()["state"] == "stale"
+
+    clock[0] = 100.0 + workbench.CACHE_STALE_AFTER + 1.0
+    snap3 = workbench.snapshot_data(fetch=True, force=True)
+    assert snap3["data"]["state"] == "unavailable"
+    assert workbench.status()["error"] == "TimeoutError"
+
+    clock[0] = 500.0
+    _stub(monkeypatch, SAMPLE_V2)
+    assert workbench.snapshot_data(fetch=True, force=True)["data"]["state"] == "ok"
+
+    bad = deepcopy(SAMPLE_V2)
+    bad["agents"][0]["project"] = "/" + "Users/alice/secret"
+    clock[0] = 520.0
+    _stub(monkeypatch, bad)
+    snap_bad = workbench.snapshot_data(fetch=True, force=True)
+    assert snap_bad["data"]["state"] == "unavailable"
+    assert workbench.status()["error"] == "ValueError"
+
+def test_k3b_renders_combined_total_with_breakdown_and_falls_back(monkeypatch):
+    from PIL import ImageDraw
+    from kindle_mcp_dashboard.defaults import build_k3b_dashboard
+    from kindle_mcp_dashboard.renderer import render_dashboard
+
+    cfg = validate_dashboard(build_k3b_dashboard(DEFAULT_DASHBOARD))
+    values = {
+        "system.time": "22:55",
+        "weather.current": "24℃ 晴",
+        "system.battery": 90,
+        "system.charging": False,
+        "system.client_version": "1.13.1",
+        "workbench.k3b": {
+            "summary": {"collected": True, "cache_stale": False, "data": workbench._decode(SAMPLE_V2)},
+            "credits": None,
+            "weather_city": "湛江",
+            "relay_status": "中继正常",
+        },
+    }
+    texts: list[str] = []
+    orig = ImageDraw.ImageDraw.text
+    def spy(self, xy, text, *args, **kwargs):
+        texts.append(str(text))
+        return orig(self, xy, text, *args, **kwargs)
+    monkeypatch.setattr(ImageDraw.ImageDraw, "text", spy)
+    im = render_dashboard(cfg, values=values, fetch=False)
+    assert im.size == (600, 800) and im.mode == "L"
+    assert len(set(im.get_flattened_data())) <= 16
+    assert "7.53 亿" in texts
+    assert any("本机 6494.4 万" in t and "WB 6.88 亿" in t for t in texts)
+    assert any("3894" in t and "缓 94%" in t for t in texts)
+    assert any("2.86 亿" in t for t in texts)
+
+    legacy = deepcopy(SAMPLE_V2)
+    legacy["quota"].pop("combined_usage")
+    legacy["quota"].pop("remote_usage")
+    texts.clear()
+    values["workbench.k3b"]["summary"]["data"] = workbench._decode(legacy)
+    im_legacy = render_dashboard(cfg, values=values, fetch=False)
+    assert im_legacy.size == (600, 800)
+    assert "5934.4万" in texts
+    assert any("540" in t for t in texts)
+    assert not any("本机" in t and "WB" in t for t in texts)

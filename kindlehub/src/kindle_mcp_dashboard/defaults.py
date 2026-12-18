@@ -34,6 +34,7 @@ DEVICE_PROFILES = {
         "width": 758,
         "height": 1024,
         "grayscale": 16,
+        "top_inset": 40,
     },
 }
 

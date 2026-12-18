@@ -12,7 +12,7 @@ import time
 import urllib.request
 from typing import Any
 
-TIMEOUT = 2.0
+TIMEOUT = 4.0
 TTL = 45.0
 # Workbench 每 60 秒预热一次；两轮都未更新，再额外留一个 TTL 容错。
 CACHE_STALE_AFTER = TTL + 2 * 60
@@ -23,7 +23,9 @@ _SLOT = re.compile(r"\d{2}:\d{2}\Z")
 _STATES = {"ok", "partial", "stale", "unavailable"}
 _AGENT_STATUSES = {"running", "waiting", "error", "idle", "unknown", "disconnected"}
 _CONFIDENCES = {"high", "medium", "low"}
-_PATH_PREFIXES = ("/Users/", "/home/", "/private/")
+_PATH_PREFIXES = ("/Users/", "/home/", "/private/", "/tmp/", "/var/", "/etc/")
+_WIN_PATH = re.compile(r"(?i)(?<![a-z0-9])[a-z]:[\\/]")
+_REALMS = {"cn", "intl", "all", "unknown"}
 _STATE_WARNINGS = {
     "partial": "数据不完整",
     "stale": "数据已过期",
@@ -98,7 +100,7 @@ def _text(value: Any, limit: int = 24, *, allow_none: bool = False,
     cleaned = value.strip()
     if non_empty and not cleaned:
         raise ValueError("empty text")
-    if any(prefix in cleaned for prefix in _PATH_PREFIXES):
+    if any(prefix in cleaned for prefix in _PATH_PREFIXES) or _WIN_PATH.search(cleaned):
         raise ValueError("path leakage rejected")
     return cleaned[:limit]
 
@@ -186,6 +188,89 @@ def _decode_channels(raw: Any) -> list[dict[str, Any]] | None:
     return items
 
 
+def _pct_int(value: Any) -> int | None:
+    out = _nonneg_int(value, rounded=True)
+    if out is not None and out > 100:
+        raise ValueError("invalid percentage")
+    return out
+
+
+
+_DATE = re.compile(r"\d{4}-\d{2}-\d{2}\Z")
+
+
+def _text_opt(value: Any, limit: int, *, non_empty: bool = False) -> str | None:
+    return None if value is None else _text(value, limit, non_empty=non_empty)
+
+
+def _decode_usage_models(raw: Any) -> list[dict[str, Any]]:
+    if raw is None:
+        return []
+    if not isinstance(raw, list):
+        raise ValueError("invalid usage models")
+    out: list[dict[str, Any]] = []
+    for entry in raw[:3]:
+        if not isinstance(entry, dict):
+            raise ValueError("invalid usage model entry")
+        out.append({
+            "model": _text(entry.get("model"), 48, non_empty=True),
+            "calls": _count(entry.get("calls")),
+            "tokens_human": _text_opt(entry.get("tokens_human"), 16),
+            "share_pct": _pct_int(entry.get("share_pct")),
+        })
+    return out
+
+
+def _decode_remote_usage(raw: Any) -> dict[str, Any] | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise ValueError("invalid remote_usage block")
+    available = raw.get("available")
+    if available is not None and type(available) is not bool:
+        raise ValueError("invalid remote_usage available flag")
+    stale = raw.get("stale")
+    if stale is not None and type(stale) is not bool:
+        raise ValueError("invalid remote_usage stale flag")
+    date_val = raw.get("date")
+    if date_val is not None:
+        date_val = _text(date_val, 10, non_empty=True)
+        if not _DATE.fullmatch(date_val):
+            raise ValueError("invalid remote_usage date")
+    hhmm = raw.get("updated_hhmm")
+    if hhmm is not None and _next_slot(hhmm) is None:
+        raise ValueError("invalid remote_usage updated_hhmm")
+    return {
+        "available": bool(available),
+        "stale": bool(stale),
+        "date": date_val,
+        "calls": _count(raw.get("calls")),
+        "total_tokens_human": _text_opt(raw.get("total_tokens_human"), 16),
+        "cache_pct": _pct_int(raw.get("cache_pct")),
+        "updated_hhmm": hhmm,
+        "top_models": _decode_usage_models(raw.get("top_models")),
+    }
+
+
+def _decode_combined_usage(raw: Any) -> dict[str, Any] | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise ValueError("invalid combined_usage block")
+    wb_stale = raw.get("wb_stale")
+    if wb_stale is not None and type(wb_stale) is not bool:
+        raise ValueError("invalid combined_usage wb_stale flag")
+    return {
+        "available": bool(raw.get("available")),
+        "calls": _count(raw.get("calls")),
+        "total_tokens_human": _text_opt(raw.get("total_tokens_human"), 16),
+        "cache_pct": _pct_int(raw.get("cache_pct")),
+        "local_tokens_human": _text_opt(raw.get("local_tokens_human"), 16),
+        "wb_tokens_human": _text_opt(raw.get("wb_tokens_human"), 16),
+        "wb_stale": bool(wb_stale),
+        "top_models": _decode_usage_models(raw.get("top_models")),
+    }
+
 def _decode_quota(raw: Any) -> dict[str, Any] | None:
     if raw is None:
         return None
@@ -194,6 +279,19 @@ def _decode_quota(raw: Any) -> dict[str, Any] | None:
     available = raw.get("available")
     if type(available) is not bool:
         raise ValueError("invalid quota available flag")
+    upd_hhmm = raw.get("remote_updated_hhmm")
+    if upd_hhmm is not None and _next_slot(upd_hhmm) is None:
+        raise ValueError("invalid remote_updated_hhmm")
+    ca_raw = raw.get("checkin_available")
+    if ca_raw is not None and type(ca_raw) is not bool:
+        raise ValueError("invalid checkin_available flag")
+    realm_raw = raw.get("remote_realm")
+    if realm_raw is not None:
+        realm_val = _text(realm_raw, 8, non_empty=True)
+        if realm_val not in _REALMS:
+            raise ValueError("invalid remote_realm")
+    else:
+        realm_val = None
     models_raw = raw.get("top_models")
     if models_raw is None:
         models_raw = []
@@ -213,9 +311,18 @@ def _decode_quota(raw: Any) -> dict[str, Any] | None:
         "available": available,
         "calls": _count(raw.get("calls")),
         "total_tokens_human": _text(raw.get("total_tokens_human"), 16, allow_none=True),
+        "cache_pct": _pct_int(raw.get("cache_pct")),
+        "engines_count": _count(raw.get("engines_count")),
         "top_models": top_models,
         "accounts_ready": _count(raw.get("accounts_ready")),
         "accounts_total": _count(raw.get("accounts_total")),
+        "remote_balance": _nonneg_int(raw.get("remote_balance"), rounded=True),
+        "remote_accounts": _count(raw.get("remote_accounts")),
+        "remote_updated_hhmm": upd_hhmm,
+        "remote_realm": realm_val,
+        "remote_usage": _decode_remote_usage(raw.get("remote_usage")),
+        "combined_usage": _decode_combined_usage(raw.get("combined_usage")),
+        "checkin_available": ca_raw,
         "checkin_done": _count(raw.get("checkin_done")),
         "checkin_total": _count(raw.get("checkin_total")),
         "free_tokens_unclaimed_count": _count(raw.get("free_tokens_unclaimed_count")),
@@ -258,7 +365,7 @@ def _decode(payload: Any) -> dict[str, Any]:
     return out
 
 
-def _fetch(url: str) -> tuple[dict[str, Any], str]:
+def _fetch(url: str) -> tuple[dict[str, Any], str, bool]:
     try:
         req = urllib.request.Request(
             url.rstrip("/") + "/api/kindle-summary?v=2",
@@ -270,17 +377,27 @@ def _fetch(url: str) -> tuple[dict[str, Any], str]:
             body = resp.read(MAX_RESPONSE_BYTES + 1)
         if len(body) > MAX_RESPONSE_BYTES:
             raise ValueError("summary response too large")
-        return _decode(json.loads(body.decode("utf-8"))), ""
+        return _decode(json.loads(body.decode("utf-8"))), "", False
+    except (TimeoutError, OSError) as exc:
+        return _unavailable(), type(exc).__name__, True
     except Exception as exc:  # noqa: BLE001
-        return _unavailable(), type(exc).__name__
+        return _unavailable(), type(exc).__name__, False
 
 
 def _ensure_cache(settings: dict[str, Any] | None, fetch: bool, force: bool) -> float:
     now = time.monotonic()
     if fetch and (force or now - _cache["at"] >= TTL):
         url = ((settings or {}).get("workbench") or {}).get("url") or DEFAULT_URL
-        data, error = _fetch(str(url))
-        _cache.update({"data": data, "at": now, "error": error})
+        data, error, transient = _fetch(str(url))
+        done = time.monotonic()
+        prev = _cache["data"]
+        if (transient and isinstance(prev, dict)
+                and prev.get("state") in {"ok", "partial"}
+                and (done - _cache["at"]) <= CACHE_STALE_AFTER):
+            _cache["error"] = error
+        else:
+            _cache.update({"data": data, "at": done, "error": error})
+        return done
     return now
 
 
